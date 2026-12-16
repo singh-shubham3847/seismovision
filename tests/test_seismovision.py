@@ -1,4 +1,4 @@
-"""Automated tests for SEISMOVISION protocol, serial manager, state, and dashboard."""
+"""Automated verification suite for SEISMOVISION."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import queue
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,32 +15,34 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from components.event_log import (  # noqa: E402
-    append_event,
-    events_to_dataframe,
-    filter_events_df,
-    save_session_csv,
-)
-from components.grid_tracker import (  # noqa: E402
-    init_grid_state,
-    record_grid_tilt_event,
-    select_grid_cell,
-)
-from config import GRID_COORDINATES, VALID_COMMANDS  # noqa: E402
-from hardware.protocol import (  # noqa: E402
+from communication.connection_handler import ConnectionHandler  # noqa: E402
+from communication.protocol import (  # noqa: E402
+    TelemetryPacket,
     build_command,
+    build_heartbeat,
+    format_duration_sec,
     format_uptime_ms,
     parse_serial_line,
 )
-from hardware.serial_manager import SerialManager  # noqa: E402
+from communication.serial_manager import SerialManager  # noqa: E402
+from components.event_table import filter_event_dataframe  # noqa: E402
+from components.graphs import build_distance_figure, build_tilt_figure  # noqa: E402
+from components.session_store import (  # noqa: E402
+    dispatch_robot_command,
+    events_to_dataframe,
+    ingest_telemetry_packet,
+    init_session_state,
+    is_ir_obstacle,
+    readings_to_dataframe,
+    save_dataframe_csv,
+)
+from config import VALID_COMMANDS  # noqa: E402
 
 
 class FakeSerialPort:
-    """In-memory fake pyserial port for deterministic unit tests."""
+    """Deterministic in-memory serial port for unit and safety tests."""
 
-    def __init__(self, incoming_lines: list[bytes] | None = None, fail_open: bool = False):
-        if fail_open:
-            raise OSError("Simulated COM port unavailable")
+    def __init__(self, incoming_lines: list[bytes] | None = None):
         self.is_open = True
         self.written: list[bytes] = []
         self._rx: queue.Queue[bytes] = queue.Queue()
@@ -72,175 +74,185 @@ class FakeSerialPort:
 
 
 # ---------------------------------------------------------------------------
-# Protocol Tests
+# 1. Protocol & Formatting Tests
 # ---------------------------------------------------------------------------
-def test_build_command_valid_and_invalid():
+def test_build_command_and_heartbeat():
     for cmd in VALID_COMMANDS:
         wire = build_command(cmd.lower())
         assert wire.endswith("\n")
-        assert wire.count("\n") == 1
-        parsed = json.loads(wire)
-        assert parsed == {"type": "command", "action": cmd}
+        assert json.loads(wire) == {"type": "command", "action": cmd}
+
+    assert json.loads(build_heartbeat()) == {"type": "heartbeat"}
 
     with pytest.raises(ValueError):
-        build_command("JUMP")
-    with pytest.raises(ValueError):
-        build_command("")
+        build_command("TURBO")
 
 
-def test_parse_telemetry_valid_and_invalid():
-    line = (
-        '{"type":"telemetry","motor_status":"MOVING","direction":"FORWARD",'
-        '"tilt_detected":true,"servo_status":"LOWERED","uptime_ms":12345}'
+def test_parse_telemetry_missing_and_invalid_fields():
+    full = (
+        '{"type":"telemetry","tilt_state":1,"distance_cm":45.6,"ir_state":0,'
+        '"motor_status":"RUNNING","motor_direction":"FORWARD","servo_status":"RAISED","uptime_ms":12000}'
     )
-    res = parse_serial_line(line)
+    res = parse_serial_line(full)
     assert res.ok is True
-    assert res.packet_type == "telemetry"
     assert res.telemetry is not None
-    assert res.telemetry.motor_status == "MOVING"
-    assert res.telemetry.direction == "FORWARD"
-    assert res.telemetry.tilt_detected is True
-    assert res.telemetry.servo_status == "LOWERED"
-    assert res.telemetry.uptime_ms == 12345
+    assert res.telemetry.tilt_state == 1
+    assert res.telemetry.distance_cm == 45.6
+    assert res.telemetry.ir_state == 0
+    assert res.telemetry.motor_status == "RUNNING"
+    assert res.telemetry.motor_direction == "FORWARD"
+    assert res.telemetry.servo_status == "RAISED"
+    assert res.telemetry.uptime_ms == 12000
 
-    # Invalid JSON
-    bad_json = parse_serial_line("{not valid json")
-    assert bad_json.ok is False
-    assert "Invalid JSON" in (bad_json.parse_error or "")
+    # Null ultrasonic distance and missing fields handled safely without inventing values
+    partial = '{"type":"telemetry","tilt_state":0,"distance_cm":null,"motor_status":"STOPPED"}'
+    res2 = parse_serial_line(partial)
+    assert res2.ok is True
+    assert res2.telemetry is not None
+    assert res2.telemetry.tilt_state == 0
+    assert res2.telemetry.distance_cm is None
+    assert res2.telemetry.ir_state is None
+    assert res2.telemetry.servo_status == "UNKNOWN"
 
-    # Missing required field
-    missing = parse_serial_line('{"type":"telemetry","motor_status":"STOPPED"}')
-    assert missing.ok is False
-    assert "Missing telemetry fields" in (missing.parse_error or "")
+    # Malformed JSON ignored safely
+    bad = parse_serial_line("{bad json")
+    assert bad.ok is False
+    assert "Invalid JSON" in (bad.parse_error or "")
 
-    # Boolean passed for uptime_ms must be rejected
-    bool_uptime = parse_serial_line(
-        '{"type":"telemetry","motor_status":"STOPPED","direction":"NONE",'
-        '"tilt_detected":false,"servo_status":"RAISED","uptime_ms":true}'
-    )
-    assert bool_uptime.ok is False
+    # Arduino Uno plain-text tilt mode
+    assert parse_serial_line("HIGH", allow_plain_tilt=False).ok is False
+    uno_hi = parse_serial_line("HIGH", allow_plain_tilt=True)
+    assert uno_hi.ok is True and uno_hi.telemetry is not None and uno_hi.telemetry.tilt_state == 1
+    uno_lo = parse_serial_line("NORMAL POSITION", allow_plain_tilt=True)
+    assert uno_lo.ok is True and uno_lo.telemetry is not None and uno_lo.telemetry.tilt_state == 0
 
-    # Ack & error
-    ack = parse_serial_line('{"type":"ack","action":"PROBE_UP","status":"OK"}')
-    assert ack.ok is True
-    assert ack.packet_type == "ack"
-    assert ack.ack_action == "PROBE_UP"
-
-    err = parse_serial_line('{"type":"error","message":"Unknown command"}')
-    assert err.ok is True
-    assert err.packet_type == "error"
-    assert err.error_message == "Unknown command"
+    assert format_uptime_ms(12000) == "00:00:12"
+    assert format_duration_sec(3661) == "01:01:01"
 
 
-def test_format_uptime_ms():
-    assert format_uptime_ms(None) == "--:--:--"
-    assert format_uptime_ms(0) == "00:00:00"
-    assert format_uptime_ms(12_000) == "00:00:12"
-    assert format_uptime_ms(3_665_000) == "01:01:05"
+def test_tilt_software_debounce_and_polarity():
+    state: dict = {}
+    init_session_state(state)
+    state["tilt_active_high"] = True
+    state["tilt_debounce_ms"] = 100
+
+    t0 = datetime.now()
+    def _pkt(val: int, dt_ms: int) -> TelemetryPacket:
+        return TelemetryPacket(
+            tilt_state=val,
+            distance_cm=None,
+            ir_state=None,
+            motor_status="STOPPED",
+            motor_direction="NONE",
+            servo_status="DISABLED",
+            uptime_ms=dt_ms,
+            received_at=t0 + timedelta(milliseconds=dt_ms),
+        )
+
+    ingest_telemetry_packet(state, _pkt(0, 0))
+    # Brief 40 ms bounce to 1 -> must NOT trigger event
+    ingest_telemetry_packet(state, _pkt(1, 20))
+    ingest_telemetry_packet(state, _pkt(0, 60))
+    assert state["tilt_event_count"] == 0
+
+    # Sustained 1 across >= 100 ms -> triggers 1 event
+    ingest_telemetry_packet(state, _pkt(1, 200))
+    ingest_telemetry_packet(state, _pkt(1, 320))
+    assert state["tilt_event_count"] == 1
+    assert state["latest_packet"].tilt_state == 1
 
 
 # ---------------------------------------------------------------------------
-# SerialManager Tests
+# 2. SerialManager, Flood Protection, Timeout & Safe Stop Tests
 # ---------------------------------------------------------------------------
-def test_serial_manager_telemetry_commands_and_safe_stop():
-    fake_port = FakeSerialPort()
-
-    def factory(**_kwargs):
-        return fake_port
-
+def test_serial_manager_telemetry_flood_protection_and_safe_stop():
+    fake = FakeSerialPort()
     mgr = SerialManager(
-        serial_factory=factory,
-        telemetry_timeout_sec=1.5,
-        reconnect_interval_sec=0.5,
+        serial_factory=lambda **_k: fake,
+        telemetry_timeout_sec=2.0,
+        heartbeat_interval_sec=0.3,
+        command_min_interval_sec=0.5,
     )
     try:
-        ok, _ = mgr.connect("COM9", baud_rate=115200, auto_reconnect=True)
+        ok, _ = mgr.connect(port="COM4", baud_rate=115200, auto_reconnect=True)
         assert ok is True
 
-        fake_port.push_line(
-            '{"type":"telemetry","motor_status":"STOPPED","direction":"NONE",'
-            '"tilt_detected":false,"servo_status":"RAISED","uptime_ms":1000}'
+        fake.push_line(
+            '{"type":"telemetry","tilt_state":0,"distance_cm":33.2,"ir_state":1,'
+            '"motor_status":"STOPPED","motor_direction":"NONE","servo_status":"DISABLED","uptime_ms":500}'
         )
-        fake_port.push_line(
-            '{"type":"telemetry","motor_status":"MOVING","direction":"FORWARD",'
-            '"tilt_detected":true,"servo_status":"RAISED","uptime_ms":1250}'
-        )
-        fake_port.push_line("{broken_json")
+        fake.push_line("{broken_json")
+        time.sleep(0.2)
 
-        time.sleep(0.25)
+        packets = mgr.drain_telemetry()
+        assert len(packets) == 1
+        assert packets[0].distance_cm == 33.2
+
         snap = mgr.get_snapshot()
-        assert snap["connection_state"] == "CONNECTED"
-        assert snap["packets_received"] == 2
-        assert snap["invalid_json_count"] == 1
-        assert snap["telemetry"] is not None
-        assert snap["telemetry"].tilt_detected is True
+        assert snap["diagnostics"].invalid_json_count == 1
 
-        events = mgr.drain_events()
-        types = [e["event_type"] for e in events]
-        assert "CONNECTION" in types
-        assert "TILT_EVENT" in types
-        assert "ERROR" in types
+        # Repeated identical FORWARD within 0.5s should be flood-protected (throttled)
+        ok1, _ = mgr.send_command("FORWARD")
+        ok2, msg2 = mgr.send_command("FORWARD")
+        assert ok1 is True and ok2 is True
+        assert "debounced" in msg2.lower()
 
-        sent, _ = mgr.send_command("FORWARD")
-        assert sent is True
-        assert any(b'"action":"FORWARD"' in w for w in fake_port.written)
+        # Emergency STOP is NEVER throttled
+        ok_stop, _ = mgr.send_command("STOP")
+        assert ok_stop is True
 
-        # Manual disconnect must send STOP prior to closing
+        fwd_writes = [w for w in fake.written if b'"action":"FORWARD"' in w]
+        stop_writes = [w for w in fake.written if b'"action":"STOP"' in w]
+        assert len(fwd_writes) == 1
+        assert len(stop_writes) >= 1
+
+        # Disconnect must send STOP before closing port
         mgr.disconnect()
-        assert any(b'"action":"STOP"' in w for w in fake_port.written)
-        assert fake_port.is_open is False
-        assert mgr.get_snapshot()["connection_state"] == "DISCONNECTED"
-        assert mgr.get_snapshot()["telemetry"] is None
+        assert fake.is_open is False
+        assert len([w for w in fake.written if b'"action":"STOP"' in w]) >= 2
     finally:
         mgr.shutdown()
 
 
-def test_serial_manager_timeout_triggers_safe_stop_and_reconnect():
-    ports_created: list[FakeSerialPort] = []
+def test_serial_manager_timeout_triggers_safety_stop_and_reconnect():
+    created: list[FakeSerialPort] = []
 
-    def factory(**_kwargs):
-        initial_lines = []
-        if len(ports_created) >= 1:
-            # Reconnected port immediately resumes ESP32 telemetry
-            initial_lines.append(
-                b'{"type":"telemetry","motor_status":"STOPPED","direction":"NONE",'
-                b'"tilt_detected":false,"servo_status":"RAISED","uptime_ms":200}\n'
+    def factory(**_k):
+        lines = []
+        if len(created) >= 1:
+            lines.append(
+                b'{"type":"telemetry","tilt_state":0,"distance_cm":50.0,"ir_state":1,'
+                b'"motor_status":"STOPPED","motor_direction":"NONE","servo_status":"DISABLED","uptime_ms":100}\n'
             )
-        port = FakeSerialPort(incoming_lines=initial_lines)
-        ports_created.append(port)
-        return port
+        p = FakeSerialPort(incoming_lines=lines)
+        created.append(p)
+        return p
 
     mgr = SerialManager(
         serial_factory=factory,
         telemetry_timeout_sec=0.25,
         reconnect_interval_sec=0.15,
+        heartbeat_interval_sec=10.0,
     )
+    handler = ConnectionHandler(mgr)
     try:
-        ok, _ = mgr.connect("COM5", baud_rate=115200, auto_reconnect=True)
+        ok, _ = handler.connect(port="COM7", baud_rate=115200, auto_reconnect=True)
         assert ok is True
-        assert len(ports_created) == 1
 
-        # Wait past telemetry_timeout_sec without sending packets -> timeout + safe stop
         time.sleep(0.4)
-        first_port = ports_created[0]
-        assert any(b'"action":"STOP"' in w for w in first_port.written)
-        events = mgr.drain_events()
+        assert any(b'"action":"STOP"' in w for w in created[0].written)
+        events = handler.drain_events()
         assert any(e["event_type"] == "SAFETY_STOP" for e in events)
 
-        # Auto-reconnect should reopen a new port handle and resume CONNECTED
         deadline = time.monotonic() + 1.5
         while time.monotonic() < deadline:
-            snap = mgr.get_snapshot()
-            if (
-                len(ports_created) >= 2
-                and snap["connection_state"] == "CONNECTED"
-                and snap["telemetry"] is not None
-            ):
+            snap = handler.get_snapshot()
+            if len(created) >= 2 and snap["connection_state"] == "CONNECTED" and snap["telemetry"] is not None:
                 break
             time.sleep(0.05)
 
-        snap = mgr.get_snapshot()
-        assert len(ports_created) >= 2
+        snap = handler.get_snapshot()
+        assert len(created) >= 2
         assert snap["connection_state"] == "CONNECTED"
         assert snap["telemetry"] is not None
     finally:
@@ -248,114 +260,113 @@ def test_serial_manager_timeout_triggers_safe_stop_and_reconnect():
 
 
 # ---------------------------------------------------------------------------
-# Grid & Event Log & CSV Tests
+# 3. Tilt Edge Counting, IR Polarity, Graphs & CSV Export Tests
 # ---------------------------------------------------------------------------
-def test_grid_tracker_state():
-    grid = init_grid_state()
-    assert len(grid) == 25
-    assert set(grid.keys()) == set(GRID_COORDINATES)
+def test_tilt_edge_counting_ir_polarity_graphs_and_csv(tmp_path: Path):
+    state: dict = {}
+    init_session_state(state)
+    state["ir_active_low"] = True
+    state["ultrasonic_warn_cm"] = 25.0
 
-    select_grid_cell(grid, "C4", datetime(2026, 12, 10, 12, 0, 0))
-    record_grid_tilt_event(grid, "C4", datetime(2026, 12, 10, 12, 0, 5))
-    assert grid["C4"]["visits"] == 1
-    assert grid["C4"]["tilt_events"] == 1
-    assert grid["C4"]["last_selected"] == "12:00:00"
-    assert grid["C4"]["last_tilt_at"] == "12:00:05"
-
-    with pytest.raises(ValueError):
-        select_grid_cell(grid, "Z9")
-
-
-def test_event_log_filtering_and_csv_export(tmp_path: Path):
-    entries: list[dict] = []
-    append_event(
-        entries,
-        event_type="CONNECTION",
-        grid_position="A1",
-        tilt_state="CLEAR",
-        robot_status="STOPPED (NONE)",
-        servo_status="RAISED",
-        description="Connected COM3",
-    )
-    append_event(
-        entries,
-        event_type="TILT_EVENT",
-        grid_position="B2",
-        tilt_state="DETECTED",
-        robot_status="MOVING (FORWARD)",
-        servo_status="LOWERED",
-        description="Tilt switch triggered",
-    )
-
-    df = events_to_dataframe(entries)
-    assert len(df) == 2
-    assert list(df.columns) == [
-        "Timestamp",
-        "Event Type",
-        "Grid Position",
-        "Tilt Sensor State",
-        "Robot Status",
-        "Servo State",
-        "Description",
+    t0 = datetime.now() - timedelta(seconds=10)
+    # 0 -> 1 (counts 1), repeated 1 (must NOT increment), 1 -> 0, 0 -> 1 (counts 2)
+    samples = [
+        (0, 40.0, 1, t0),
+        (1, 20.0, 0, t0 + timedelta(seconds=2)),
+        (1, None, 0, t0 + timedelta(seconds=4)),
+        (0, 35.0, 1, t0 + timedelta(seconds=6)),
+        (1, 30.0, 1, t0 + timedelta(seconds=8)),
     ]
+    for tilt, dist, ir_val, ts in samples:
+        ingest_telemetry_packet(
+            state,
+            TelemetryPacket(
+                tilt_state=tilt,
+                distance_cm=dist,
+                ir_state=ir_val,
+                motor_status="STOPPED",
+                motor_direction="NONE",
+                servo_status="RAISED",
+                uptime_ms=1000,
+                received_at=ts,
+            ),
+        )
 
-    filtered = filter_events_df(df, event_types=["TILT_EVENT"], grid_positions=["B2"])
-    assert len(filtered) == 1
-    assert filtered.iloc[0]["Tilt Sensor State"] == "DETECTED"
+    assert state["tilt_event_count"] == 2
+    assert state["ir_event_count"] == 1
+    assert state["us_obstacle_count"] == 1
+    assert state["tilt_normal_duration_sec"] == pytest.approx(4.0, abs=0.1)
+    assert state["tilt_detected_duration_sec"] == pytest.approx(4.0, abs=0.1)
 
-    saved_path = save_session_csv(df, "SES-TEST", sessions_dir=tmp_path)
-    assert saved_path.exists()
-    content = saved_path.read_text(encoding="utf-8")
-    assert "Tilt switch triggered" in content
-    assert "B2" in content
+    # IR polarity test
+    assert is_ir_obstacle(0, True) is True
+    assert is_ir_obstacle(1, True) is False
+    assert is_ir_obstacle(1, False) is True
+    assert is_ir_obstacle(None, True) is None
+
+    # Graphs build cleanly
+    tilt_fig = build_tilt_figure(state["readings"], window_seconds=60)
+    dist_fig = build_distance_figure(state["readings"], window_seconds=60, warn_cm=25.0)
+    assert tilt_fig is not None
+    assert dist_fig is not None
+
+    # CSV export exact columns and empty string for null distance
+    df_read = readings_to_dataframe(state["readings"])
+    assert list(df_read.columns) == [
+        "timestamp",
+        "tilt_state",
+        "ultrasonic_distance_cm",
+        "ir_state",
+        "motor_status",
+        "motor_direction",
+        "servo_status",
+    ]
+    csv_path = save_dataframe_csv(df_read, "test_readings.csv", sessions_dir=tmp_path)
+    assert csv_path.exists()
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 6
+    assert ",," in lines[3]  # null distance on 3rd sample stays empty
+
+    # Event filtering
+    df_ev = events_to_dataframe(state["event_log"])
+    tilt_only = filter_event_dataframe(df_ev, category_filter="Tilt events")
+    assert len(tilt_only) == 3  # two 0->1 detections + one 1->0 clear
+
+    # Simulation command dispatch
+    state["simulation_mode"] = True
+    ok, _ = dispatch_robot_command(state, "FORWARD")
+    assert ok is True
+    assert state["sim_state"]["motor_status"] == "RUNNING"
+    assert state["sim_state"]["motor_direction"] == "FORWARD"
 
 
 # ---------------------------------------------------------------------------
-# Streamlit AppTest Smoke Test
+# 4. Multipage Streamlit AppTest Smoke Check (Simulation Mode)
 # ---------------------------------------------------------------------------
-def test_streamlit_app_smoke_demo_mode():
+def test_streamlit_multipage_app_smoke():
     from streamlit.testing.v1 import AppTest
 
-    at = AppTest.from_file(str(ROOT_DIR / "app.py"), default_timeout=15)
+    at = AppTest.from_file(str(ROOT_DIR / "app.py"), default_timeout=20)
     at.run()
     assert not at.exception
 
-    # Toggle Demo Mode ON
-    demo_toggle = next(t for t in at.toggle if t.key == "toggle_demo_mode")
-    demo_toggle.set_value(True).run()
+    # Enable Simulation Mode via sidebar toggle
+    sim_toggle = next(t for t in at.toggle if t.key == "sidebar_sim_toggle")
+    sim_toggle.set_value(True).run()
     assert not at.exception
-    assert at.session_state["demo_mode"] is True
+    assert at.session_state["simulation_mode"] is True
 
-    # Click grid cell C3 and FORWARD command in Demo Mode
-    c3_btn = next(b for b in at.button if b.key == "grid_btn_C3")
-    c3_btn.click().run()
-    assert at.session_state["current_grid"] == "C3"
-
-    fwd_btn = next(b for b in at.button if b.key == "cmd_forward")
-    fwd_btn.click().run()
-    assert at.session_state["demo_state"]["motor_status"] == "MOVING"
-    assert at.session_state["demo_state"]["direction"] == "FORWARD"
-
-    stop_btn = next(b for b in at.button if b.key == "cmd_stop")
-    stop_btn.click().run()
-    assert at.session_state["demo_state"]["motor_status"] == "STOPPED"
-
-    # Probe Down / Probe Up in Demo Mode
-    probe_down_btn = next(b for b in at.button if b.key == "servo_panel_down")
-    probe_down_btn.click().run()
-    assert at.session_state["demo_state"]["servo_status"] == "LOWERED"
-
-    probe_up_btn = next(b for b in at.button if b.key == "servo_panel_up")
-    probe_up_btn.click().run()
-    assert at.session_state["demo_state"]["servo_status"] == "RAISED"
-
-    # Clear Log requires confirmation
-    req_clear = next(b for b in at.button if b.key == "btn_request_clear_log")
-    req_clear.click().run()
-    assert at.session_state["confirm_clear_log"] is True
-    assert len(at.session_state["event_log"]) > 0
-
-    confirm_clear = next(b for b in at.button if b.key == "btn_confirm_clear_log")
-    confirm_clear.click().run()
-    assert at.session_state["confirm_clear_log"] is False
-    assert len(at.session_state["event_log"]) == 0
+    # Navigate across all key pages via AppTest.switch_page
+    for page_rel in [
+        "pages/tilt_analysis.py",
+        "pages/distance_monitoring.py",
+        "pages/ir_monitoring.py",
+        "pages/robot_control.py",
+        "pages/event_history.py",
+        "pages/data_management.py",
+        "pages/settings.py",
+        "pages/about.py",
+        "pages/dashboard.py",
+    ]:
+        at.switch_page(page_rel).run()
+        assert not at.exception, f"Exception on page {page_rel}: {at.exception}"

@@ -1,1 +1,1 @@
-"""UI and state management components for SEISMOVISION."""
+"""Reusable UI and session state components for SEISMOVISION."""

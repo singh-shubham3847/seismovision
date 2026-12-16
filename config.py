@@ -1,28 +1,48 @@
-"""Configuration constants for the SEISMOVISION dashboard."""
+"""Central configuration constants for SEISMOVISION."""
 
 from pathlib import Path
 
-APP_TITLE = "SEISMOVISION"
-APP_SUBTITLE = "ESP32 Robotic Seismograph Prototype — Telemetry & Control"
-APP_VERSION = "0.1.0-mvp"
+APP_NAME = "SEISMOVISION"
+APP_TAGLINE = "Robotic Seismic & Obstacle Monitoring Dashboard"
+APP_VERSION = "1.0.0"
 
 BASE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = BASE_DIR / "assets"
+LOGO_PATH = ASSETS_DIR / "logo.png"
 DATA_DIR = BASE_DIR / "data"
 SESSIONS_DIR = DATA_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Serial communication settings
+# Serial / Transport settings
 DEFAULT_BAUD_RATE = 115200
 SUPPORTED_BAUD_RATES = [115200, 9600, 57600, 230400]
 SERIAL_READ_TIMEOUT_SEC = 0.1
 SERIAL_WRITE_TIMEOUT_SEC = 0.5
-TELEMETRY_TIMEOUT_SEC = 3.0
+TELEMETRY_TIMEOUT_SEC = 3.5
+HEARTBEAT_INTERVAL_SEC = 1.0
 RECONNECT_INTERVAL_SEC = 2.5
 
-# Live UI refresh cadence (seconds) for Streamlit fragment polling
+# Command flooding protection (STOP is never throttled)
+COMMAND_MIN_INTERVAL_SEC = 0.15
+
+# UI polling cadence for live updates
 UI_REFRESH_INTERVAL_SEC = 0.5
 
-# Protocol commands (Laptop -> ESP32)
+# Sensor defaults
+DEFAULT_ULTRASONIC_WARN_CM = 25.0
+MAX_VALID_ULTRASONIC_CM = 450.0
+DEFAULT_IR_ACTIVE_LOW = True  # True: 0 = Obstacle Detected, 1 = Clear
+DEFAULT_TILT_ACTIVE_HIGH = True  # True: 1/HIGH = Tilt Detected, 0/LOW = Normal
+DEFAULT_TILT_DEBOUNCE_MS = 0     # Hardware firmware debounces at 30-40ms; optional extra software debounce (ms)
+
+# Time window options (seconds) for real-time graphs
+TIME_WINDOW_OPTIONS = {
+    "1 min (60s)": 60,
+    "5 min": 300,
+    "15 min": 900,
+}
+
+# Commands (Laptop -> ESP32)
 COMMAND_FORWARD = "FORWARD"
 COMMAND_BACKWARD = "BACKWARD"
 COMMAND_LEFT = "LEFT"
@@ -61,26 +81,12 @@ SERVO_COMMANDS = frozenset(
 )
 
 # Telemetry enums
-VALID_MOTOR_STATUSES = frozenset({"STOPPED", "MOVING", "EMERGENCY_STOP", "UNKNOWN"})
-VALID_DIRECTIONS = frozenset({"NONE", "FORWARD", "BACKWARD", "LEFT", "RIGHT", "UNKNOWN"})
-VALID_SERVO_STATUSES = frozenset({"RAISED", "LOWERED", "UNKNOWN"})
+VALID_MOTOR_STATUSES = frozenset({"STOPPED", "RUNNING", "UNKNOWN"})
+VALID_DIRECTIONS = frozenset(
+    {"FORWARD", "BACKWARD", "LEFT", "RIGHT", "NONE", "UNKNOWN"}
+)
+VALID_SERVO_STATUSES = frozenset({"RAISED", "LOWERED", "DISABLED", "UNKNOWN"})
 
-# 5x5 manual grid coordinates (A1..E5)
-GRID_ROWS = ["A", "B", "C", "D", "E"]
-GRID_COLS = [1, 2, 3, 4, 5]
-GRID_COORDINATES = [f"{row}{col}" for row in GRID_ROWS for col in GRID_COLS]
-DEFAULT_GRID_POSITION = "A1"
-
-# Event log configuration
-MAX_LOG_ENTRIES = 2000
-EVENT_TYPES = [
-    "CONNECTION",
-    "COMMAND",
-    "TILT_EVENT",
-    "SERVO",
-    "GRID_SELECT",
-    "SAFETY_STOP",
-    "ERROR",
-    "SESSION",
-    "DEMO",
-]
+# Bounded history sizes
+MAX_READING_HISTORY = 10000
+MAX_EVENT_HISTORY = 5000
